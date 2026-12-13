@@ -1,4 +1,7 @@
 runpod>=1.7.0
+torch==2.6.0
+torchaudio==2.6.0
+torchvision==0.21.0
 faster-whisper>=1.0.3
 demucs>=4.0.1
 chatterbox-tts
