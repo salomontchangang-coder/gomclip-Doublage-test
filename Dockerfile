@@ -12,8 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt && \
-    pip install --no-cache-dir --upgrade torchvision
+RUN pip install --no-cache-dir -r /app/requirements.txt
 
 # Pré-charge Faster-Whisper + Demucs + vérifie l'import Chatterbox au build
 RUN python -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')" && \
