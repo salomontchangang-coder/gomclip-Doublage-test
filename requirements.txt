@@ -8,3 +8,4 @@ chatterbox-tts
 numpy<2.0
 scipy
 requests
+edge-tts
