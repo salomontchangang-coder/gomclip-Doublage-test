@@ -1,0 +1,7 @@
+runpod>=1.7.0
+faster-whisper>=1.0.3
+demucs>=4.0.1
+chatterbox-tts
+numpy<2.0
+scipy
+requests
