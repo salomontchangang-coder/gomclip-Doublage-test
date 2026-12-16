@@ -1,7 +1,7 @@
 """
 GomClip — Worker Doublage IA Hybride (RunPod Serverless) - v2 Précision Timeline
 - Calage exact sur word_timestamps + suppression des silences TTS (zéro retard)
-- Traduction calibrée en nombre de mots + atempo fluide jusqu'à 1.70x (aucune phrase coupée)
+- Traduction calibrée en nombre de mots + langue 100 % stricte + atempo fluide jusqu'à 1.70x
 - Détection pitch multi-trames anti-erreur d'octave (Homme / Femme)
 - Ducking dynamique : 100 % des bruits originaux préservés dès que personne ne parle
 """
@@ -149,6 +149,7 @@ def _analyze_and_translate_gemini(
         f"4. Gender & Speaker consistency: strictly follow 'voice_hint' and dialogue context! Never give a female voice to a male speaker or vice versa. "
         f"Assign consistent voices ONLY from: "
         f"Puck (young dynamic male), Charon (deep/serious male), Fenrir (energetic hero male), Kore (clear female), Aoede (calm/warm female).\n"
+        f"5. STRICT LANGUAGE: Translate 100% of EVERY segment into {lang_name} ONLY. Never leave any English/source word or partial phrase untranslated.\n"
         f"Requested mode hint: {dub_mode}.\n"
         f"Return ONLY JSON: "
         f"{{\"content_type\":\"storytelling|series\",\"genre\":\"anime_cartoon|serious_drama\","
@@ -230,7 +231,7 @@ def _synth_gemini_tts(
 ) -> None:
     lang_map = {"fr": "français", "en": "anglais", "es": "espagnol", "pt": "portugais", "ar": "arabe"}
     lang_label = lang_map.get(target_lang, target_lang)
-    prompt = f"Parle en {lang_label} natif ({tone}) sans pause au début : {text}"
+    prompt = f"[Speak strictly in {lang_label} only, {tone}, no pause at start] {text}"
 
     if openrouter_api_key:
         try:
