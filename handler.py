@@ -11,6 +11,7 @@ import base64
 import json
 import subprocess
 import tempfile
+import threading
 import time
 import warnings
 import wave
@@ -270,6 +271,22 @@ async def _synth_edge_tts(text: str, target_lang: str, gender: str, out_mp3: Pat
     await comm.save(str(out_mp3))
 
 
+def _run_edge_tts_sync(text: str, target_lang: str, gender: str, out_mp3: Path) -> None:
+    err: list[Exception] = []
+
+    def _runner() -> None:
+        try:
+            asyncio.run(_synth_edge_tts(text, target_lang, gender, out_mp3))
+        except Exception as e:
+            err.append(e)
+
+    t = threading.Thread(target=_runner)
+    t.start()
+    t.join()
+    if err:
+        raise err[0]
+
+
 def _fit_wav_to_slot(in_audio: Path, out_wav: Path, max_dur_sec: float, target_sr: int) -> np.ndarray:
     probe_wav = in_audio.with_suffix(".probe.wav")
     _run_cmd([
@@ -414,7 +431,7 @@ def handler(job: dict) -> dict:
                     engine_used = "gemini_tts_openrouter" if openrouter_api_key else "gemini_tts"
                 except Exception:
                     raw_mp3 = work / f"edge_{i:03d}.mp3"
-                    asyncio.run(_synth_edge_tts(txt, target_lang, dseg["gender"], raw_mp3))
+                    _run_edge_tts_sync(txt, target_lang, dseg["gender"], raw_mp3)
                     raw_audio = raw_mp3
                     engine_used = "edge_tts_fallback"
             else:
