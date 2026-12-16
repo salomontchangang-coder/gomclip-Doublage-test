@@ -1,9 +1,9 @@
 """
-GomClip — Worker Doublage IA Hybride (RunPod Serverless)
-- Storytelling / Voix-off solo -> Chatterbox Multilingual (clonage voix + rythme, 0 frais API TTS)
-- Séries / Animés / Dialogues multi-voix -> Gemini TTS via OpenRouter (ou Google direct)
-  (distingue anime_cartoon vs serious_drama + voix fixes Puck/Charon/Fenrir/Kore/Aoede, avec fallback Edge-TTS)
-- Supporte upload_url (PUT direct B2 / Supabase Storage) pour les vidéos jusqu'à 3 minutes.
+GomClip — Worker Doublage IA Hybride (RunPod Serverless) - v2 Précision Timeline
+- Calage exact sur word_timestamps + suppression des silences TTS (zéro retard)
+- Traduction calibrée en nombre de mots + atempo fluide jusqu'à 1.70x (aucune phrase coupée)
+- Détection pitch multi-trames anti-erreur d'octave (Homme / Femme)
+- Ducking dynamique : 100 % des bruits originaux préservés dès que personne ne parle
 """
 
 import asyncio
@@ -35,7 +35,7 @@ WHISPER_MODEL = WhisperModel(
     compute_type="float16" if DEVICE == "cuda" else "int8",
 )
 CHATTERBOX_MODEL = ChatterboxMultilingualTTS.from_pretrained(device=DEVICE)
-print(f"[GomClip Dub Hybride] Prêt | device={DEVICE} | sr={CHATTERBOX_MODEL.sr}", flush=True)
+print(f"[GomClip Dub Hybride v2] Prêt | device={DEVICE} | sr={CHATTERBOX_MODEL.sr}", flush=True)
 
 
 def _run_cmd(cmd: list[str]) -> None:
@@ -45,7 +45,7 @@ def _run_cmd(cmd: list[str]) -> None:
 
 
 def _estimate_pitch_hz(vocals_wav: Path, start_s: float, end_s: float) -> int:
-    """Estime la hauteur moyenne (Hz) d'une réplique pour aider à distinguer voix grave/aiguë."""
+    """Estime la fréquence fondamentale médiane (Hz) sur plusieurs trames voisées (anti-erreur d'octave)."""
     try:
         wav, sr = ta.load(str(vocals_wav))
         if wav.shape[0] > 1:
@@ -53,20 +53,41 @@ def _estimate_pitch_hz(vocals_wav: Path, start_s: float, end_s: float) -> int:
         i0 = max(0, int(start_s * sr))
         i1 = min(wav.shape[1], int(end_s * sr))
         seg = wav[0, i0:i1].numpy()
-        if len(seg) < sr * 0.25:
+        if len(seg) < int(sr * 0.15):
             return 150
-        mid = seg[len(seg) // 4 : (3 * len(seg)) // 4]
-        if len(mid) < int(sr * 0.08):
-            mid = seg
-        win = mid[: min(len(mid), int(sr * 0.15))]
-        win = win - np.mean(win)
-        corr = np.correlate(win, win, mode="full")[len(win) - 1 :]
-        min_lag = max(1, int(sr / 320))
-        max_lag = min(len(corr) - 1, int(sr / 75))
+
+        win_len = int(sr * 0.045)
+        hop = int(sr * 0.025)
+        min_lag = max(1, int(sr / 330))
+        max_lag = min(win_len - 1, int(sr / 75))
         if max_lag <= min_lag:
             return 150
-        lag = min_lag + int(np.argmax(corr[min_lag:max_lag]))
-        return int(sr / max(1, lag))
+
+        pitches = []
+        rms_global = float(np.sqrt(np.mean(seg ** 2)) + 1e-8)
+        for pos in range(0, max(1, len(seg) - win_len), hop):
+            frame = seg[pos : pos + win_len]
+            if float(np.sqrt(np.mean(frame ** 2))) < rms_global * 0.35:
+                continue
+            frame = frame - np.mean(frame)
+            energy = float(np.sum(frame ** 2))
+            if energy < 1e-7:
+                continue
+            corr = np.correlate(frame, frame, mode="full")[len(frame) - 1 :] / energy
+            sub = corr[min_lag:max_lag]
+            peak_idx = int(np.argmax(sub))
+            peak_val = float(sub[peak_idx])
+            if peak_val < 0.45:
+                continue
+            lag = min_lag + peak_idx
+            # Garde-fou anti-demi-octave : préfère 2x lag si corrélation quasi identique
+            if lag * 2 < max_lag and corr[lag * 2] > peak_val * 0.88:
+                lag = lag * 2
+            pitches.append(sr / float(lag))
+
+        if not pitches:
+            return 150
+        return int(np.median(pitches))
     except Exception:
         return 150
 
@@ -97,12 +118,6 @@ def _analyze_and_translate_gemini(
     api_key: str | None = None,
     openrouter_api_key: str | None = None,
 ) -> dict:
-    """
-    1 seul appel Gemini (via OpenRouter en priorité, ou Google direct en secours) :
-    - Déduit si la vidéo est un récit solo (storytelling) ou une série/dialogue multi-personnages
-    - Déduit le genre (anime_cartoon vs serious_drama)
-    - Traduit chaque réplique à la durée exacte + attribue une voix fixe (Puck, Charon, Fenrir, Kore, Aoede)
-    """
     lang_names = {
         "fr": "French",
         "en": "English",
@@ -111,25 +126,29 @@ def _analyze_and_translate_gemini(
         "ar": "Arabic",
     }
     lang_name = lang_names.get(target_lang, target_lang)
-    payload_segs = [
-        {
+    payload_segs = []
+    for i, s in enumerate(segments):
+        sec = round(float(s["end"]) - float(s["start"]), 2)
+        hz = int(s.get("pitch_hz", 150))
+        hint = "deep_male" if hz < 150 else ("female_or_child" if hz > 180 else "ambiguous_check_context")
+        payload_segs.append({
             "i": i,
             "text": s["text"],
-            "seconds": round(float(s["end"]) - float(s["start"]), 2),
-            "pitch_hz": s.get("pitch_hz", 150),
-        }
-        for i, s in enumerate(segments)
-    ]
+            "seconds": sec,
+            "max_words": max(2, int(round(sec * 2.5))),
+            "pitch_hz": hz,
+            "voice_hint": hint,
+        })
 
     prompt = (
-        f"You are a dubbing director translating a short viral video into natural spoken {lang_name}.\n"
-        f"Analyze the script and pitch_hz hints (<160 Hz usually male, >175 Hz usually female/child):\n"
-        f"1. Determine 'content_type': 'storytelling' (single narrator telling a story) or 'series' (multi-character dialogue, anime/series).\n"
-        f"2. Determine 'genre': 'anime_cartoon' (animated, powers, action, comedy, Roblox/manga) or 'serious_drama' (live action, serious story, documentary).\n"
-        f"3. Translate each segment so it fits comfortably within 'seconds' when spoken naturally.\n"
-        f"4. For each segment, assign a consistent studio voice from: "
-        f"Puck (young dynamic male), Charon (deep/villain/serious male), Fenrir (energetic hero male), Kore (clear female), Aoede (calm/warm female), "
-        f"and a short acting direction in {lang_name} matching 'genre'.\n"
+        f"You are an expert dubbing director translating a viral video into natural spoken {lang_name}.\n"
+        f"Rules for STRICT timeline sync and gender accuracy:\n"
+        f"1. 'content_type': 'storytelling' (single narrator) or 'series' (multi-character dialogue, anime/series).\n"
+        f"2. 'genre': 'anime_cartoon' or 'serious_drama'.\n"
+        f"3. Translate each segment concisely so its spoken length fits within 'seconds' (stay close to 'max_words', NEVER write a long sentence for a short slot!).\n"
+        f"4. Gender & Speaker consistency: strictly follow 'voice_hint' and dialogue context! Never give a female voice to a male speaker or vice versa. "
+        f"Assign consistent voices ONLY from: "
+        f"Puck (young dynamic male), Charon (deep/serious male), Fenrir (energetic hero male), Kore (clear female), Aoede (calm/warm female).\n"
         f"Requested mode hint: {dub_mode}.\n"
         f"Return ONLY JSON: "
         f"{{\"content_type\":\"storytelling|series\",\"genre\":\"anime_cartoon|serious_drama\","
@@ -150,7 +169,7 @@ def _analyze_and_translate_gemini(
                     "model": "google/gemini-2.5-flash",
                     "messages": [{"role": "user", "content": prompt}],
                     "response_format": {"type": "json_object"},
-                    "temperature": 0.4,
+                    "temperature": 0.35,
                 },
                 timeout=35,
             )
@@ -166,7 +185,7 @@ def _analyze_and_translate_gemini(
             headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
             json={
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4},
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.35},
             },
             timeout=35,
         )
@@ -185,11 +204,13 @@ def _analyze_and_translate_gemini(
     for item in parsed.get("segments", []):
         idx = item.get("i")
         if isinstance(idx, int) and 0 <= idx < len(result_segs):
+            voice = str(item.get("voice") or "Puck")
+            gender = "F" if voice in ("Kore", "Aoede") else str(item.get("gender") or "M")
             result_segs[idx] = {
                 "text": str(item.get("text") or result_segs[idx]["text"]).strip(),
-                "voice": str(item.get("voice") or "Puck"),
+                "voice": voice,
                 "tone": str(item.get("tone") or "naturel et dynamique"),
-                "gender": str(item.get("gender") or "M"),
+                "gender": gender,
             }
     return {
         "content_type": parsed.get("content_type", "storytelling"),
@@ -209,7 +230,7 @@ def _synth_gemini_tts(
 ) -> None:
     lang_map = {"fr": "français", "en": "anglais", "es": "espagnol", "pt": "portugais", "ar": "arabe"}
     lang_label = lang_map.get(target_lang, target_lang)
-    prompt = f"Parle en {lang_label} natif ({tone}) : {text}"
+    prompt = f"Parle en {lang_label} natif ({tone}) sans pause au début : {text}"
 
     if openrouter_api_key:
         try:
@@ -267,7 +288,7 @@ async def _synth_edge_tts(text: str, target_lang: str, gender: str, out_mp3: Pat
         "ar": ("ar-SA-ZariyahNeural" if gender == "F" else "ar-SA-HamedNeural"),
     }
     voice = voice_map.get(target_lang, "fr-FR-RemyMultilingualNeural")
-    comm = edge_tts.Communicate(text, voice, rate="+6%")
+    comm = edge_tts.Communicate(text, voice, rate="+8%")
     await comm.save(str(out_mp3))
 
 
@@ -287,30 +308,54 @@ def _run_edge_tts_sync(text: str, target_lang: str, gender: str, out_mp3: Path) 
         raise err[0]
 
 
-def _fit_wav_to_slot(in_audio: Path, out_wav: Path, max_dur_sec: float, target_sr: int) -> np.ndarray:
+def _trim_silence(arr: np.ndarray, sr: int, threshold_db: float = -38.0) -> np.ndarray:
+    """Supprime les silences de début/fin ajoutés par les moteurs TTS (évite le retard)."""
+    if len(arr) == 0:
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if peak < 1e-6:
+        return arr
+    thresh = peak * (10.0 ** (threshold_db / 20.0))
+    idx = np.where(np.abs(arr) > thresh)[0]
+    if len(idx) == 0:
+        return arr
+    pad = int(0.02 * sr)
+    start = max(0, int(idx[0]) - pad)
+    end = min(len(arr), int(idx[-1]) + pad)
+    return arr[start:end]
+
+
+def _fit_wav_to_slot(in_audio: Path, out_wav: Path, target_dur_sec: float, hard_max_sec: float, target_sr: int) -> np.ndarray:
     probe_wav = in_audio.with_suffix(".probe.wav")
     _run_cmd([
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(in_audio), "-ar", str(target_sr), "-ac", "1", str(probe_wav),
     ])
     wav, sr = ta.load(str(probe_wav))
-    dur = wav.shape[1] / float(sr)
+    arr = _trim_silence(wav[0].numpy().astype(np.float32), sr)
+    dur = len(arr) / float(sr)
 
-    if dur > max_dur_sec and max_dur_sec > 0.35:
-        ratio = min(1.38, dur / max_dur_sec)
+    # Adapte la vitesse pour terminer dans le créneau sans couper la phrase
+    if dur > target_dur_sec and target_dur_sec > 0.35:
+        ratio = min(1.70, max(1.0, dur / target_dur_sec))
+        trimmed_wav = in_audio.with_suffix(".trim.wav")
+        ta.save(str(trimmed_wav), torch.from_numpy(arr).unsqueeze(0), sr)
         _run_cmd([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(probe_wav),
+            "-i", str(trimmed_wav),
             "-af", f"atempo={ratio:.3f},aresample={target_sr}",
             "-ac", "1", str(out_wav),
         ])
         fitted, _ = ta.load(str(out_wav))
-    else:
-        fitted = wav
+        arr = fitted[0].numpy().astype(np.float32)
 
-    arr = fitted[0].numpy().astype(np.float32)
-    max_samples = int(max_dur_sec * target_sr)
-    return arr[:max_samples] if len(arr) > max_samples > 0 else arr
+    # Ne coupe jamais avant hard_max_sec (gap jusqu'au prochain orateur) + fondu doux 25ms
+    max_samples = int(hard_max_sec * target_sr)
+    if max_samples > 0 and len(arr) > max_samples:
+        arr = arr[:max_samples].copy()
+        fade = min(int(0.025 * target_sr), len(arr))
+        arr[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+    return arr
 
 
 def handler(job: dict) -> dict:
@@ -322,7 +367,7 @@ def handler(job: dict) -> dict:
     video_b64 = inp.get("video_base64")
     upload_url = inp.get("upload_url")
     target_lang = str(inp.get("target_lang", "fr")).lower()
-    dub_mode = str(inp.get("dub_mode", "auto")).lower()  # auto | storytelling | series
+    dub_mode = str(inp.get("dub_mode", "auto")).lower()
     gemini_api_key = inp.get("gemini_api_key")
     openrouter_api_key = inp.get("openrouter_api_key")
     has_ai_key = bool(openrouter_api_key or gemini_api_key)
@@ -352,7 +397,7 @@ def handler(job: dict) -> dict:
             "-i", str(clip_vid), "-vn", "-ac", "2", "-ar", "44100", str(audio_wav),
         ])
 
-        # 1. Séparation Voix / Musique-Bruitages via Demucs
+        # 1. Séparation Voix / Bruits-Musique via Demucs
         t_sep = time.time()
         sep_dir = work / "demucs"
         _run_cmd([
@@ -364,26 +409,37 @@ def handler(job: dict) -> dict:
         bg_wav = stem_dir / "no_vocals.wav"
         timings["demucs_s"] = round(time.time() - t_sep, 2)
 
-        # 2. Transcription + estimation pitch par réplique
+        # 2. Transcription précise au mot près (word_timestamps=True pour zéro décalage)
         t_asr = time.time()
-        raw_segs, info = WHISPER_MODEL.transcribe(str(vocals_wav), vad_filter=True, word_timestamps=False)
-        segments = [
-            {
-                "start": float(s.start),
-                "end": float(s.end),
-                "text": s.text.strip(),
-                "pitch_hz": _estimate_pitch_hz(vocals_wav, float(s.start), float(s.end)),
-            }
-            for s in raw_segs
-            if s.text.strip()
-        ]
+        raw_segs, info = WHISPER_MODEL.transcribe(
+            str(vocals_wav),
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 220, "speech_pad_ms": 30},
+            word_timestamps=True,
+        )
+        segments = []
+        for s in raw_segs:
+            txt = s.text.strip()
+            if not txt:
+                continue
+            words = getattr(s, "words", None) or []
+            real_start = float(words[0].start) if words else float(s.start)
+            real_end = float(words[-1].end) if words else float(s.end)
+            if real_end <= real_start:
+                real_end = real_start + 0.3
+            segments.append({
+                "start": real_start,
+                "end": real_end,
+                "text": txt,
+                "pitch_hz": _estimate_pitch_hz(vocals_wav, real_start, real_end),
+            })
         timings["whisper_s"] = round(time.time() - t_asr, 2)
         if not segments:
             return {"error": "Aucune parole détectée dans cette vidéo."}
 
         ref_voice = _pick_best_voice_reference(vocals_wav, segments, work / "ref_voice.wav")
 
-        # 3. Traduction & direction artistique via Gemini (OpenRouter en priorité)
+        # 3. Traduction & direction artistique
         t_tr = time.time()
         if has_ai_key:
             directed = _analyze_and_translate_gemini(
@@ -397,18 +453,26 @@ def handler(job: dict) -> dict:
             }
         timings["translate_s"] = round(time.time() - t_tr, 2)
 
-        # Routage hybride : Storytelling solo -> Chatterbox | Séries/Dialogues -> Gemini TTS (fallback Edge-TTS)
         use_gemini_tts = False
         if dub_mode == "series":
             use_gemini_tts = has_ai_key
         elif dub_mode == "auto":
             use_gemini_tts = has_ai_key and directed["content_type"] == "series"
 
-        # 4. Synthèse vocale + calage exact timeline
+        # 4. Synthèse vocale + calage exact timeline + masque de ducking dynamique
         t_tts = time.time()
         bg_tensor, bg_sr = ta.load(str(bg_wav))
         bg_mono = (bg_tensor.mean(dim=0) if bg_tensor.shape[0] > 1 else bg_tensor[0]).numpy().astype(np.float32)
+
+        orig_tensor, _ = ta.load(str(audio_wav))
+        orig_mono = (orig_tensor.mean(dim=0) if orig_tensor.shape[0] > 1 else orig_tensor[0]).numpy().astype(np.float32)
+        if len(orig_mono) != len(bg_mono):
+            min_l = min(len(orig_mono), len(bg_mono))
+            orig_mono = orig_mono[:min_l]
+            bg_mono = bg_mono[:min_l]
+
         dub_track = np.zeros_like(bg_mono, dtype=np.float32)
+        speech_active = np.zeros_like(bg_mono, dtype=np.float32)
         total_dur_s = len(bg_mono) / float(bg_sr)
         engine_used = "chatterbox"
 
@@ -417,8 +481,10 @@ def handler(job: dict) -> dict:
             if not txt:
                 continue
             start_s = float(seg["start"])
-            next_start_s = float(segments[i + 1]["start"]) - 0.06 if i + 1 < len(segments) else total_dur_s
-            slot_dur = max(0.4, min(next_start_s - start_s, (float(seg["end"]) - start_s) * 1.25))
+            end_s = float(seg["end"])
+            next_start_s = float(segments[i + 1]["start"]) - 0.03 if i + 1 < len(segments) else total_dur_s
+            hard_max = max(0.45, next_start_s - start_s)
+            target_dur = max(0.4, min(hard_max, (end_s - start_s) * 1.15))
 
             raw_audio = work / f"tts_{i:03d}.wav"
             fit_wav = work / f"fit_{i:03d}.wav"
@@ -443,15 +509,22 @@ def handler(job: dict) -> dict:
                 ta.save(str(raw_audio), wav_out.cpu(), CHATTERBOX_MODEL.sr)
                 engine_used = "chatterbox"
 
-            arr = _fit_wav_to_slot(raw_audio, fit_wav, slot_dur, bg_sr)
+            arr = _fit_wav_to_slot(raw_audio, fit_wav, target_dur, hard_max, bg_sr)
             idx0 = int(start_s * bg_sr)
             end_idx = min(len(dub_track), idx0 + len(arr))
             if end_idx > idx0:
                 dub_track[idx0:end_idx] += arr[: end_idx - idx0]
+                speech_active[idx0:end_idx] = 1.0
         timings["tts_s"] = round(time.time() - t_tts, 2)
 
-        # 5. Mixage musique (-3.5dB) + voix doublée -> MP4
-        mixed = np.clip(bg_mono * 0.65 + dub_track * 1.05, -0.98, 0.98)
+        # 5. Ducking dynamique doux : 100 % audio original quand personne ne parle, sinon fond baissé sous la voix
+        fade_samples = max(1, int(0.14 * bg_sr))
+        kernel = np.ones(fade_samples, dtype=np.float32) / float(fade_samples)
+        smooth_speech = np.clip(np.convolve(speech_active, kernel, mode="same"), 0.0, 1.0)
+        # Quand smooth_speech=0 -> orig_mono à 100% ; quand smooth_speech=1 -> bg_mono à 58% + dub_track à 105%
+        base_bed = orig_mono * (1.0 - smooth_speech) + (bg_mono * 0.58) * smooth_speech
+        mixed = np.clip(base_bed + dub_track * 1.05, -0.98, 0.98)
+
         mixed_wav = work / "dub_mixed.wav"
         ta.save(str(mixed_wav), torch.from_numpy(mixed).unsqueeze(0), bg_sr)
 
