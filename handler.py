@@ -1,9 +1,9 @@
 """
-GomClip — Worker Doublage IA Hybride (RunPod Serverless) - v2 Précision Timeline
-- Calage exact sur word_timestamps + suppression des silences TTS (zéro retard)
-- Traduction calibrée en nombre de mots + langue 100 % stricte + atempo fluide jusqu'à 1.70x
-- Détection pitch multi-trames anti-erreur d'octave (Homme / Femme)
-- Ducking dynamique : 100 % des bruits originaux préservés dès que personne ne parle
+GomClip — Worker Doublage IA Hybride (RunPod Serverless) - v3 Synchro Stricte
+- Reset PTS strict (-avoid_negative_ts make_zero) pour 0 décalage vidéo/audio
+- Calage exact sur word_timestamps + trim silence agressif (-26 dB)
+- Traduction calibrée + langue 100 % stricte + atempo fluide jusqu'à 1.95x
+- Détection pitch multi-trames + Ducking dynamique (bruits originaux préservés)
 """
 
 import asyncio
@@ -35,7 +35,7 @@ WHISPER_MODEL = WhisperModel(
     compute_type="float16" if DEVICE == "cuda" else "int8",
 )
 CHATTERBOX_MODEL = ChatterboxMultilingualTTS.from_pretrained(device=DEVICE)
-print(f"[GomClip Dub Hybride v2] Prêt | device={DEVICE} | sr={CHATTERBOX_MODEL.sr}", flush=True)
+print(f"[GomClip Dub Hybride v3] Prêt | device={DEVICE} | sr={CHATTERBOX_MODEL.sr}", flush=True)
 
 
 def _run_cmd(cmd: list[str]) -> None:
@@ -80,7 +80,6 @@ def _estimate_pitch_hz(vocals_wav: Path, start_s: float, end_s: float) -> int:
             if peak_val < 0.45:
                 continue
             lag = min_lag + peak_idx
-            # Garde-fou anti-demi-octave : préfère 2x lag si corrélation quasi identique
             if lag * 2 < max_lag and corr[lag * 2] > peak_val * 0.88:
                 lag = lag * 2
             pitches.append(sr / float(lag))
@@ -135,7 +134,7 @@ def _analyze_and_translate_gemini(
             "i": i,
             "text": s["text"],
             "seconds": sec,
-            "max_words": max(2, int(round(sec * 2.5))),
+            "max_words": max(2, int(round(sec * 2.4))),
             "pitch_hz": hz,
             "voice_hint": hint,
         })
@@ -309,8 +308,8 @@ def _run_edge_tts_sync(text: str, target_lang: str, gender: str, out_mp3: Path) 
         raise err[0]
 
 
-def _trim_silence(arr: np.ndarray, sr: int, threshold_db: float = -38.0) -> np.ndarray:
-    """Supprime les silences de début/fin ajoutés par les moteurs TTS (évite le retard)."""
+def _trim_silence(arr: np.ndarray, sr: int, threshold_db: float = -26.0) -> np.ndarray:
+    """Supprime agressivement les silences/souffles de début et fin ajoutés par les moteurs TTS."""
     if len(arr) == 0:
         return arr
     peak = float(np.max(np.abs(arr)))
@@ -320,7 +319,7 @@ def _trim_silence(arr: np.ndarray, sr: int, threshold_db: float = -38.0) -> np.n
     idx = np.where(np.abs(arr) > thresh)[0]
     if len(idx) == 0:
         return arr
-    pad = int(0.02 * sr)
+    pad = int(0.01 * sr)
     start = max(0, int(idx[0]) - pad)
     end = min(len(arr), int(idx[-1]) + pad)
     return arr[start:end]
@@ -336,9 +335,8 @@ def _fit_wav_to_slot(in_audio: Path, out_wav: Path, target_dur_sec: float, hard_
     arr = _trim_silence(wav[0].numpy().astype(np.float32), sr)
     dur = len(arr) / float(sr)
 
-    # Adapte la vitesse pour terminer dans le créneau sans couper la phrase
     if dur > target_dur_sec and target_dur_sec > 0.35:
-        ratio = min(1.70, max(1.0, dur / target_dur_sec))
+        ratio = min(1.95, max(1.0, dur / target_dur_sec))
         trimmed_wav = in_audio.with_suffix(".trim.wav")
         ta.save(str(trimmed_wav), torch.from_numpy(arr).unsqueeze(0), sr)
         _run_cmd([
@@ -350,7 +348,6 @@ def _fit_wav_to_slot(in_audio: Path, out_wav: Path, target_dur_sec: float, hard_
         fitted, _ = ta.load(str(out_wav))
         arr = fitted[0].numpy().astype(np.float32)
 
-    # Ne coupe jamais avant hard_max_sec (gap jusqu'au prochain orateur) + fondu doux 25ms
     max_samples = int(hard_max_sec * target_sr)
     if max_samples > 0 and len(arr) > max_samples:
         arr = arr[:max_samples].copy()
@@ -391,7 +388,9 @@ def handler(job: dict) -> dict:
         audio_wav = work / "audio.wav"
         _run_cmd([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(in_vid), "-t", str(max_seconds), "-c", "copy", str(clip_vid),
+            "-fflags", "+genpts", "-i", str(in_vid),
+            "-t", str(max_seconds), "-c", "copy", "-avoid_negative_ts", "make_zero",
+            str(clip_vid),
         ])
         _run_cmd([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -410,12 +409,12 @@ def handler(job: dict) -> dict:
         bg_wav = stem_dir / "no_vocals.wav"
         timings["demucs_s"] = round(time.time() - t_sep, 2)
 
-        # 2. Transcription précise au mot près (word_timestamps=True pour zéro décalage)
+        # 2. Transcription précise au mot près (word_timestamps=True)
         t_asr = time.time()
         raw_segs, info = WHISPER_MODEL.transcribe(
             str(vocals_wav),
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 220, "speech_pad_ms": 30},
+            vad_parameters={"min_silence_duration_ms": 220, "speech_pad_ms": 20},
             word_timestamps=True,
         )
         segments = []
@@ -485,7 +484,7 @@ def handler(job: dict) -> dict:
             end_s = float(seg["end"])
             next_start_s = float(segments[i + 1]["start"]) - 0.03 if i + 1 < len(segments) else total_dur_s
             hard_max = max(0.45, next_start_s - start_s)
-            target_dur = max(0.4, min(hard_max, (end_s - start_s) * 1.15))
+            target_dur = max(0.35, min(hard_max, (end_s - start_s) * 0.98))
 
             raw_audio = work / f"tts_{i:03d}.wav"
             fit_wav = work / f"fit_{i:03d}.wav"
@@ -522,7 +521,6 @@ def handler(job: dict) -> dict:
         fade_samples = max(1, int(0.14 * bg_sr))
         kernel = np.ones(fade_samples, dtype=np.float32) / float(fade_samples)
         smooth_speech = np.clip(np.convolve(speech_active, kernel, mode="same"), 0.0, 1.0)
-        # Quand smooth_speech=0 -> orig_mono à 100% ; quand smooth_speech=1 -> bg_mono à 58% + dub_track à 105%
         base_bed = orig_mono * (1.0 - smooth_speech) + (bg_mono * 0.58) * smooth_speech
         mixed = np.clip(base_bed + dub_track * 1.05, -0.98, 0.98)
 
@@ -532,9 +530,10 @@ def handler(job: dict) -> dict:
         out_mp4 = work / "dubbed_final.mp4"
         _run_cmd([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(clip_vid), "-i", str(mixed_wav),
+            "-fflags", "+genpts", "-i", str(clip_vid), "-i", str(mixed_wav),
             "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-avoid_negative_ts", "make_zero", "-shortest",
             str(out_mp4),
         ])
 
