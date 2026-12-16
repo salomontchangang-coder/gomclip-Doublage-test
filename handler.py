@@ -1,9 +1,9 @@
 """
 GomClip — Worker Doublage IA Hybride (RunPod Serverless)
 - Storytelling / Voix-off solo -> Chatterbox Multilingual (clonage voix + rythme, 0 frais API TTS)
-- Séries / Animés / Dialogues multi-voix -> Gemini 2.5 Flash TTS dirigé par Gemini 3.1 Flash Lite
-  (distingue anime_cartoon vs serious_drama + voix fixes Puck/Charon/Kore/Aoede, avec fallback Edge-TTS)
-- Supporte upload_url (PUT direct Supabase Storage) pour les vidéos jusqu'à 3 minutes.
+- Séries / Animés / Dialogues multi-voix -> Gemini TTS via OpenRouter (ou Google direct)
+  (distingue anime_cartoon vs serious_drama + voix fixes Puck/Charon/Fenrir/Kore/Aoede, avec fallback Edge-TTS)
+- Supporte upload_url (PUT direct B2 / Supabase Storage) pour les vidéos jusqu'à 3 minutes.
 """
 
 import asyncio
@@ -54,7 +54,6 @@ def _estimate_pitch_hz(vocals_wav: Path, start_s: float, end_s: float) -> int:
         seg = wav[0, i0:i1].numpy()
         if len(seg) < sr * 0.25:
             return 150
-        # Autocorrélation rapide sur trame centrale (80-320 Hz)
         mid = seg[len(seg) // 4 : (3 * len(seg)) // 4]
         if len(mid) < int(sr * 0.08):
             mid = seg
@@ -94,10 +93,11 @@ def _analyze_and_translate_gemini(
     segments: list[dict],
     target_lang: str,
     dub_mode: str,
-    api_key: str,
+    api_key: str | None = None,
+    openrouter_api_key: str | None = None,
 ) -> dict:
     """
-    1 seul appel Gemini 3.1 Flash Lite :
+    1 seul appel Gemini (via OpenRouter en priorité, ou Google direct en secours) :
     - Déduit si la vidéo est un récit solo (storytelling) ou une série/dialogue multi-personnages
     - Déduit le genre (anime_cartoon vs serious_drama)
     - Traduit chaque réplique à la durée exacte + attribue une voix fixe (Puck, Charon, Fenrir, Kore, Aoede)
@@ -136,17 +136,46 @@ def _analyze_and_translate_gemini(
         f"Segments:\n{json.dumps(payload_segs, ensure_ascii=False)}"
     )
 
-    r = requests.post(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        json={
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4},
-        },
-        timeout=35,
-    )
-    r.raise_for_status()
-    parsed = json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+    raw_text = ""
+    if openrouter_api_key:
+        try:
+            r = requests.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {openrouter_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "google/gemini-2.5-flash",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.4,
+                },
+                timeout=35,
+            )
+            r.raise_for_status()
+            raw_text = r.json()["choices"][0]["message"]["content"]
+        except Exception:
+            if not api_key:
+                raise
+
+    if not raw_text and api_key:
+        r = requests.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            json={
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4},
+            },
+            timeout=35,
+        )
+        r.raise_for_status()
+        raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    parsed = json.loads(cleaned)
 
     result_segs = [
         {"text": s["text"], "voice": "Puck", "tone": "naturel et dynamique", "gender": "M"}
@@ -168,10 +197,45 @@ def _analyze_and_translate_gemini(
     }
 
 
-def _synth_gemini_tts(text: str, voice: str, tone: str, target_lang: str, out_wav: Path, api_key: str) -> None:
+def _synth_gemini_tts(
+    text: str,
+    voice: str,
+    tone: str,
+    target_lang: str,
+    out_wav: Path,
+    api_key: str | None = None,
+    openrouter_api_key: str | None = None,
+) -> None:
     lang_map = {"fr": "français", "en": "anglais", "es": "espagnol", "pt": "portugais", "ar": "arabe"}
     lang_label = lang_map.get(target_lang, target_lang)
     prompt = f"Parle en {lang_label} natif ({tone}) : {text}"
+
+    if openrouter_api_key:
+        try:
+            r = requests.post(
+                "https://openrouter.ai/api/v1/audio/speech",
+                headers={
+                    "Authorization": f"Bearer {openrouter_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "google/gemini-3.1-flash-tts-preview",
+                    "input": prompt,
+                    "voice": voice,
+                    "response_format": "wav",
+                },
+                timeout=45,
+            )
+            r.raise_for_status()
+            out_wav.write_bytes(r.content)
+            return
+        except Exception:
+            if not api_key:
+                raise
+
+    if not api_key:
+        raise RuntimeError("Aucune clé Gemini / OpenRouter disponible pour TTS.")
+
     r = requests.post(
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent",
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
@@ -243,6 +307,8 @@ def handler(job: dict) -> dict:
     target_lang = str(inp.get("target_lang", "fr")).lower()
     dub_mode = str(inp.get("dub_mode", "auto")).lower()  # auto | storytelling | series
     gemini_api_key = inp.get("gemini_api_key")
+    openrouter_api_key = inp.get("openrouter_api_key")
+    has_ai_key = bool(openrouter_api_key or gemini_api_key)
     max_seconds = int(inp.get("max_seconds", 180))
 
     if not video_url and not video_b64:
@@ -300,10 +366,12 @@ def handler(job: dict) -> dict:
 
         ref_voice = _pick_best_voice_reference(vocals_wav, segments, work / "ref_voice.wav")
 
-        # 3. Traduction & direction artistique via Gemini 3.1 Flash Lite
+        # 3. Traduction & direction artistique via Gemini (OpenRouter en priorité)
         t_tr = time.time()
-        if gemini_api_key:
-            directed = _analyze_and_translate_gemini(segments, target_lang, dub_mode, gemini_api_key)
+        if has_ai_key:
+            directed = _analyze_and_translate_gemini(
+                segments, target_lang, dub_mode, gemini_api_key, openrouter_api_key
+            )
         else:
             directed = {
                 "content_type": "storytelling",
@@ -315,9 +383,9 @@ def handler(job: dict) -> dict:
         # Routage hybride : Storytelling solo -> Chatterbox | Séries/Dialogues -> Gemini TTS (fallback Edge-TTS)
         use_gemini_tts = False
         if dub_mode == "series":
-            use_gemini_tts = bool(gemini_api_key)
+            use_gemini_tts = has_ai_key
         elif dub_mode == "auto":
-            use_gemini_tts = bool(gemini_api_key) and directed["content_type"] == "series"
+            use_gemini_tts = has_ai_key and directed["content_type"] == "series"
 
         # 4. Synthèse vocale + calage exact timeline
         t_tts = time.time()
@@ -338,10 +406,12 @@ def handler(job: dict) -> dict:
             raw_audio = work / f"tts_{i:03d}.wav"
             fit_wav = work / f"fit_{i:03d}.wav"
 
-            if use_gemini_tts and gemini_api_key:
+            if use_gemini_tts and has_ai_key:
                 try:
-                    _synth_gemini_tts(txt, dseg["voice"], dseg["tone"], target_lang, raw_audio, gemini_api_key)
-                    engine_used = "gemini_tts"
+                    _synth_gemini_tts(
+                        txt, dseg["voice"], dseg["tone"], target_lang, raw_audio, gemini_api_key, openrouter_api_key
+                    )
+                    engine_used = "gemini_tts_openrouter" if openrouter_api_key else "gemini_tts"
                 except Exception:
                     raw_mp3 = work / f"edge_{i:03d}.mp3"
                     asyncio.run(_synth_edge_tts(txt, target_lang, dseg["gender"], raw_mp3))
