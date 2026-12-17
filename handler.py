@@ -1,9 +1,9 @@
 """
-GomClip — Worker Doublage IA Hybride (RunPod Serverless) - v3 Synchro Stricte
+GomClip — Worker Doublage IA Hybride (RunPod Serverless) - v3.1 Synchro Audio Réelle
 - Reset PTS strict (-avoid_negative_ts make_zero) pour 0 décalage vidéo/audio
-- Calage exact sur word_timestamps + trim silence agressif (-26 dB)
+- Calage sur l'onde vocale réelle (vocals.wav) + trim silence agressif (-26 dB) -> jamais en avance
 - Traduction calibrée + langue 100 % stricte + atempo fluide jusqu'à 1.95x
-- Détection pitch multi-trames + Ducking dynamique (bruits originaux préservés)
+- Ducking 100 % sur no_vocals.wav : bruits/musiques préservés, 0 fuite de voix d'origine
 """
 
 import asyncio
@@ -35,13 +35,43 @@ WHISPER_MODEL = WhisperModel(
     compute_type="float16" if DEVICE == "cuda" else "int8",
 )
 CHATTERBOX_MODEL = ChatterboxMultilingualTTS.from_pretrained(device=DEVICE)
-print(f"[GomClip Dub Hybride v3] Prêt | device={DEVICE} | sr={CHATTERBOX_MODEL.sr}", flush=True)
+print(f"[GomClip Dub Hybride v3.1] Prêt | device={DEVICE} | sr={CHATTERBOX_MODEL.sr}", flush=True)
 
 
 def _run_cmd(cmd: list[str]) -> None:
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"Commande échouée ({cmd[0]}): {res.stderr[-500:]}")
+
+
+def _snap_to_vocal_onset(
+    vocals_mono: np.ndarray, sr: int, start_s: float, end_s: float
+) -> tuple[float, float]:
+    """Cale start_s et end_s sur la vraie présence vocale dans vocals.wav (évite les voix en avance)."""
+    i0 = max(0, int(start_s * sr))
+    i1 = min(len(vocals_mono), int(end_s * sr))
+    if i1 - i0 < int(0.12 * sr):
+        return start_s, end_s
+
+    seg = np.abs(vocals_mono[i0:i1])
+    peak = float(np.max(seg))
+    if peak < 0.01:
+        return start_s, end_s
+
+    win = max(1, int(0.025 * sr))
+    kernel = np.ones(win, dtype=np.float32) / float(win)
+    env = np.convolve(seg, kernel, mode="same")
+    thresh = max(peak * 0.09, 0.012)
+    active = np.where(env >= thresh)[0]
+    if len(active) == 0:
+        return start_s, end_s
+
+    new_start = start_s + (float(active[0]) / float(sr))
+    new_end = start_s + (float(active[-1]) / float(sr))
+    # Garde au moins 0.25s de fenêtre valide
+    new_start = min(new_start, max(start_s, end_s - 0.25))
+    new_end = max(new_end, new_start + 0.25)
+    return new_start, new_end
 
 
 def _estimate_pitch_hz(vocals_wav: Path, start_s: float, end_s: float) -> int:
@@ -409,7 +439,15 @@ def handler(job: dict) -> dict:
         bg_wav = stem_dir / "no_vocals.wav"
         timings["demucs_s"] = round(time.time() - t_sep, 2)
 
-        # 2. Transcription précise au mot près (word_timestamps=True)
+        # Charge vocals.wav une seule fois pour recaler chaque début de phrase sur l'onde vocale réelle
+        vocals_tensor, vocals_sr = ta.load(str(vocals_wav))
+        vocals_mono = (
+            (vocals_tensor.mean(dim=0) if vocals_tensor.shape[0] > 1 else vocals_tensor[0])
+            .numpy()
+            .astype(np.float32)
+        )
+
+        # 2. Transcription précise au mot près + recalage sur l'onde vocale réelle
         t_asr = time.time()
         raw_segs, info = WHISPER_MODEL.transcribe(
             str(vocals_wav),
@@ -423,10 +461,11 @@ def handler(job: dict) -> dict:
             if not txt:
                 continue
             words = getattr(s, "words", None) or []
-            real_start = float(words[0].start) if words else float(s.start)
-            real_end = float(words[-1].end) if words else float(s.end)
-            if real_end <= real_start:
-                real_end = real_start + 0.3
+            raw_start = float(words[0].start) if words else float(s.start)
+            raw_end = float(words[-1].end) if words else float(s.end)
+            if raw_end <= raw_start:
+                raw_end = raw_start + 0.3
+            real_start, real_end = _snap_to_vocal_onset(vocals_mono, vocals_sr, raw_start, raw_end)
             segments.append({
                 "start": real_start,
                 "end": real_end,
@@ -463,13 +502,6 @@ def handler(job: dict) -> dict:
         t_tts = time.time()
         bg_tensor, bg_sr = ta.load(str(bg_wav))
         bg_mono = (bg_tensor.mean(dim=0) if bg_tensor.shape[0] > 1 else bg_tensor[0]).numpy().astype(np.float32)
-
-        orig_tensor, _ = ta.load(str(audio_wav))
-        orig_mono = (orig_tensor.mean(dim=0) if orig_tensor.shape[0] > 1 else orig_tensor[0]).numpy().astype(np.float32)
-        if len(orig_mono) != len(bg_mono):
-            min_l = min(len(orig_mono), len(bg_mono))
-            orig_mono = orig_mono[:min_l]
-            bg_mono = bg_mono[:min_l]
 
         dub_track = np.zeros_like(bg_mono, dtype=np.float32)
         speech_active = np.zeros_like(bg_mono, dtype=np.float32)
@@ -517,12 +549,12 @@ def handler(job: dict) -> dict:
                 speech_active[idx0:end_idx] = 1.0
         timings["tts_s"] = round(time.time() - t_tts, 2)
 
-        # 5. Ducking dynamique doux : 100 % audio original quand personne ne parle, sinon fond baissé sous la voix
+        # 5. Ducking dynamique 100 % sur no_vocals.wav : bruits/musiques intacts, 0 voix d'origine
         fade_samples = max(1, int(0.14 * bg_sr))
         kernel = np.ones(fade_samples, dtype=np.float32) / float(fade_samples)
         smooth_speech = np.clip(np.convolve(speech_active, kernel, mode="same"), 0.0, 1.0)
-        base_bed = orig_mono * (1.0 - smooth_speech) + (bg_mono * 0.58) * smooth_speech
-        mixed = np.clip(base_bed + dub_track * 1.05, -0.98, 0.98)
+        bg_gain = 0.92 * (1.0 - smooth_speech) + 0.52 * smooth_speech
+        mixed = np.clip(bg_mono * bg_gain + dub_track * 1.05, -0.98, 0.98)
 
         mixed_wav = work / "dub_mixed.wav"
         ta.save(str(mixed_wav), torch.from_numpy(mixed).unsqueeze(0), bg_sr)
