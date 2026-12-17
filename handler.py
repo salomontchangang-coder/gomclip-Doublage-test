@@ -1,8 +1,8 @@
 """
-GomClip — Worker Doublage IA Hybride (RunPod Serverless) - v3.1 Synchro Audio Réelle
+GomClip — Worker Doublage IA Hybride (RunPod Serverless) - v3.2 Voix Verrouillées par Personnage
 - Reset PTS strict (-avoid_negative_ts make_zero) pour 0 décalage vidéo/audio
 - Calage sur l'onde vocale réelle (vocals.wav) + trim silence agressif (-26 dB) -> jamais en avance
-- Traduction calibrée + langue 100 % stricte + atempo fluide jusqu'à 1.95x
+- Empreinte vocale MFCC + Pitch : chaque personnage (SPK_1, SPK_2...) garde sa voix fixe sur toute la vidéo
 - Ducking 100 % sur no_vocals.wav : bruits/musiques préservés, 0 fuite de voix d'origine
 """
 
@@ -35,7 +35,7 @@ WHISPER_MODEL = WhisperModel(
     compute_type="float16" if DEVICE == "cuda" else "int8",
 )
 CHATTERBOX_MODEL = ChatterboxMultilingualTTS.from_pretrained(device=DEVICE)
-print(f"[GomClip Dub Hybride v3.1] Prêt | device={DEVICE} | sr={CHATTERBOX_MODEL.sr}", flush=True)
+print(f"[GomClip Dub Hybride v3.2] Prêt | device={DEVICE} | sr={CHATTERBOX_MODEL.sr}", flush=True)
 
 
 def _run_cmd(cmd: list[str]) -> None:
@@ -68,7 +68,6 @@ def _snap_to_vocal_onset(
 
     new_start = start_s + (float(active[0]) / float(sr))
     new_end = start_s + (float(active[-1]) / float(sr))
-    # Garde au moins 0.25s de fenêtre valide
     new_start = min(new_start, max(start_s, end_s - 0.25))
     new_end = max(new_end, new_start + 0.25)
     return new_start, new_end
@@ -121,6 +120,70 @@ def _estimate_pitch_hz(vocals_wav: Path, start_s: float, end_s: float) -> int:
         return 150
 
 
+def _assign_speakers(vocals_mono: np.ndarray, sr: int, segments: list[dict]) -> None:
+    """Regroupe les répliques par personnage (SPK_1..SPK_5) via timbre MFCC + pitch."""
+    try:
+        mfcc_tf = ta.transforms.MFCC(
+            sample_rate=sr,
+            n_mfcc=20,
+            melkwargs={"n_fft": 1024, "hop_length": 256, "n_mels": 40},
+        )
+    except Exception:
+        for s in segments:
+            s["speaker"] = "SPK_1"
+        return
+
+    clusters: list[dict] = []
+    last_spk = "SPK_1"
+
+    for s in segments:
+        i0 = max(0, int(float(s["start"]) * sr))
+        i1 = min(len(vocals_mono), int(float(s["end"]) * sr))
+        hz = int(s.get("pitch_hz", 150))
+
+        if i1 - i0 < int(0.15 * sr):
+            s["speaker"] = last_spk
+            continue
+
+        seg_t = torch.from_numpy(vocals_mono[i0:i1]).unsqueeze(0)
+        with torch.no_grad():
+            m = mfcc_tf(seg_t)[0, 1:, :].mean(dim=-1).numpy()
+        norm = float(np.linalg.norm(m))
+        if norm < 1e-6:
+            s["speaker"] = last_spk
+            continue
+        emb = m / norm
+
+        best_c = None
+        best_sim = -1.0
+        for c in clusters:
+            med_hz = float(np.median(c["pitches"]))
+            if abs(hz - med_hz) > 55:
+                continue
+            sim = float(np.dot(emb, c["centroid"]))
+            if sim > best_sim:
+                best_sim = sim
+                best_c = c
+
+        if best_c is not None and (best_sim >= 0.80 or len(clusters) >= 5):
+            s["speaker"] = best_c["id"]
+            n = best_c["count"]
+            updated = (best_c["centroid"] * n + emb) / float(n + 1)
+            best_c["centroid"] = updated / (float(np.linalg.norm(updated)) + 1e-8)
+            best_c["pitches"].append(hz)
+            best_c["count"] = n + 1
+        elif len(clusters) < 5:
+            spk_id = f"SPK_{len(clusters) + 1}"
+            clusters.append({"id": spk_id, "centroid": emb, "pitches": [hz], "count": 1})
+            s["speaker"] = spk_id
+        else:
+            # Fallback au plus proche même si l'écart de pitch est grand
+            closest = max(clusters, key=lambda c: float(np.dot(emb, c["centroid"])))
+            s["speaker"] = closest["id"]
+
+        last_spk = s["speaker"]
+
+
 def _pick_best_voice_reference(vocals_wav: Path, segments: list[dict], out_ref: Path) -> Path:
     wav, sr = ta.load(str(vocals_wav))
     if wav.shape[0] > 1:
@@ -155,34 +218,46 @@ def _analyze_and_translate_gemini(
         "ar": "Arabic",
     }
     lang_name = lang_names.get(target_lang, target_lang)
+
+    speaker_pitches: dict[str, list[int]] = {}
     payload_segs = []
     for i, s in enumerate(segments):
         sec = round(float(s["end"]) - float(s["start"]), 2)
         hz = int(s.get("pitch_hz", 150))
-        hint = "deep_male" if hz < 150 else ("female_or_child" if hz > 180 else "ambiguous_check_context")
+        spk = str(s.get("speaker", "SPK_1"))
+        speaker_pitches.setdefault(spk, []).append(hz)
         payload_segs.append({
             "i": i,
+            "speaker": spk,
             "text": s["text"],
             "seconds": sec,
             "max_words": max(2, int(round(sec * 2.4))),
-            "pitch_hz": hz,
-            "voice_hint": hint,
         })
+
+    speaker_summary = {
+        spk: {
+            "median_pitch_hz": int(np.median(hzs)),
+            "hint": "deep_male" if np.median(hzs) < 150 else ("female_or_child" if np.median(hzs) > 180 else "check_context"),
+        }
+        for spk, hzs in speaker_pitches.items()
+    }
 
     prompt = (
         f"You are an expert dubbing director translating a viral video into natural spoken {lang_name}.\n"
-        f"Rules for STRICT timeline sync and gender accuracy:\n"
+        f"Rules for STRICT timeline sync and FIXED character voices:\n"
         f"1. 'content_type': 'storytelling' (single narrator) or 'series' (multi-character dialogue, anime/series).\n"
         f"2. 'genre': 'anime_cartoon' or 'serious_drama'.\n"
-        f"3. Translate each segment concisely so its spoken length fits within 'seconds' (stay close to 'max_words', NEVER write a long sentence for a short slot!).\n"
-        f"4. Gender & Speaker consistency: strictly follow 'voice_hint' and dialogue context! Never give a female voice to a male speaker or vice versa. "
-        f"Assign consistent voices ONLY from: "
-        f"Puck (young dynamic male), Charon (deep/serious male), Fenrir (energetic hero male), Kore (clear female), Aoede (calm/warm female).\n"
-        f"5. STRICT LANGUAGE: Translate 100% of EVERY segment into {lang_name} ONLY. Never leave any English/source word or partial phrase untranslated.\n"
+        f"3. Translate each segment concisely so its spoken length fits within 'seconds' (stay close to 'max_words').\n"
+        f"4. FIXED CHARACTER VOICES: Each 'speaker' (SPK_1, SPK_2...) is ONE character! Assign ONE unique studio voice to each speaker in 'speaker_voices' "
+        f"using ONLY: Puck (young dynamic male), Charon (deep/serious male), Fenrir (energetic hero male), Kore (clear female), Aoede (calm/warm female). "
+        f"Follow 'median_pitch_hz' and dialogue context so male characters get male voices and female characters get female voices.\n"
+        f"5. STRICT LANGUAGE: Translate 100% of EVERY segment into {lang_name} ONLY. Never leave any source word untranslated.\n"
         f"Requested mode hint: {dub_mode}.\n"
-        f"Return ONLY JSON: "
+        f"Speakers summary:\n{json.dumps(speaker_summary, ensure_ascii=False)}\n\n"
+        f"Return ONLY JSON:\n"
         f"{{\"content_type\":\"storytelling|series\",\"genre\":\"anime_cartoon|serious_drama\","
-        f"\"segments\":[{{\"i\":0,\"text\":\"...\",\"voice\":\"Puck\",\"tone\":\"...\",\"gender\":\"M|F\"}}]}}\n\n"
+        f"\"speaker_voices\":{{\"SPK_1\":{{\"voice\":\"Puck\",\"gender\":\"M\"}}}},"
+        f"\"segments\":[{{\"i\":0,\"text\":\"...\",\"tone\":\"...\"}}]}}\n\n"
         f"Segments:\n{json.dumps(payload_segs, ensure_ascii=False)}"
     )
 
@@ -199,7 +274,7 @@ def _analyze_and_translate_gemini(
                     "model": "google/gemini-2.5-flash",
                     "messages": [{"role": "user", "content": prompt}],
                     "response_format": {"type": "json_object"},
-                    "temperature": 0.35,
+                    "temperature": 0.3,
                 },
                 timeout=35,
             )
@@ -215,7 +290,7 @@ def _analyze_and_translate_gemini(
             headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
             json={
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.35},
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3},
             },
             timeout=35,
         )
@@ -227,20 +302,34 @@ def _analyze_and_translate_gemini(
         cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     parsed = json.loads(cleaned)
 
-    result_segs = [
-        {"text": s["text"], "voice": "Puck", "tone": "naturel et dynamique", "gender": "M"}
-        for s in segments
-    ]
+    valid_voices = {"Puck", "Charon", "Fenrir", "Kore", "Aoede"}
+    fallback_pool = ["Puck", "Kore", "Charon", "Aoede", "Fenrir"]
+    speaker_map: dict[str, tuple[str, str]] = {}
+    raw_spk_voices = parsed.get("speaker_voices", {}) or {}
+    for idx_spk, spk in enumerate(speaker_pitches.keys()):
+        info = raw_spk_voices.get(spk, {}) if isinstance(raw_spk_voices, dict) else {}
+        voice = str(info.get("voice") or "")
+        if voice not in valid_voices:
+            med_hz = float(np.median(speaker_pitches[spk]))
+            voice = "Kore" if med_hz > 180 else fallback_pool[idx_spk % len(fallback_pool)]
+        gender = "F" if voice in ("Kore", "Aoede") else "M"
+        speaker_map[spk] = (voice, gender)
+
+    result_segs = []
+    for s in segments:
+        v, g = speaker_map.get(str(s.get("speaker", "SPK_1")), ("Puck", "M"))
+        result_segs.append({"text": s["text"], "voice": v, "tone": "naturel et dynamique", "gender": g})
+
     for item in parsed.get("segments", []):
         idx = item.get("i")
         if isinstance(idx, int) and 0 <= idx < len(result_segs):
-            voice = str(item.get("voice") or "Puck")
-            gender = "F" if voice in ("Kore", "Aoede") else str(item.get("gender") or "M")
+            spk = str(segments[idx].get("speaker", "SPK_1"))
+            v, g = speaker_map.get(spk, ("Puck", "M"))
             result_segs[idx] = {
                 "text": str(item.get("text") or result_segs[idx]["text"]).strip(),
-                "voice": voice,
+                "voice": v,  # Verrouillé strictement par personnage
                 "tone": str(item.get("tone") or "naturel et dynamique"),
-                "gender": gender,
+                "gender": g,
             }
     return {
         "content_type": parsed.get("content_type", "storytelling"),
@@ -439,7 +528,6 @@ def handler(job: dict) -> dict:
         bg_wav = stem_dir / "no_vocals.wav"
         timings["demucs_s"] = round(time.time() - t_sep, 2)
 
-        # Charge vocals.wav une seule fois pour recaler chaque début de phrase sur l'onde vocale réelle
         vocals_tensor, vocals_sr = ta.load(str(vocals_wav))
         vocals_mono = (
             (vocals_tensor.mean(dim=0) if vocals_tensor.shape[0] > 1 else vocals_tensor[0])
@@ -476,9 +564,11 @@ def handler(job: dict) -> dict:
         if not segments:
             return {"error": "Aucune parole détectée dans cette vidéo."}
 
+        # Regroupe les répliques par personnage (SPK_1, SPK_2...) via empreinte MFCC + pitch
+        _assign_speakers(vocals_mono, vocals_sr, segments)
         ref_voice = _pick_best_voice_reference(vocals_wav, segments, work / "ref_voice.wav")
 
-        # 3. Traduction & direction artistique
+        # 3. Traduction & direction artistique avec voix verrouillée par personnage
         t_tr = time.time()
         if has_ai_key:
             directed = _analyze_and_translate_gemini(
